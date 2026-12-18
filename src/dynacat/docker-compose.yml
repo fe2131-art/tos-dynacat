@@ -1,0 +1,143 @@
+# ============================================================
+# Dynacat 3.0.4 (#873, wave98 draft)
+# - Upstream image panonim/dynacat:3.0.4 (Hub tag verified
+#   2026-12-18: amd64 24,921,796 B / arm64 23,950,662 B,
+#   manifest digest sha256:a102e38710ee..., pushed 2026-11-25).
+#   AGPL-3.0 (see upstream-LICENSE.txt, tag 3.0.4 raw, 34,523 B).
+# - Single container, one published port: the dashboard web UI
+#   (8080 inside the container) at http://<NAS>:19476/.
+#   Self-hosted dashboard (Glance fork): RSS, subreddit,
+#   Hacker News, weather, YouTube, Twitch, markets, Docker
+#   status, server stats and other widgets on one page.
+#   No external database: config is one YAML file, the image
+#   cache and the SQLite to-do database live under /app/config.
+# - Data layout (upstream Dockerfile + entrypoint.sh + Go
+#   source, tag 3.0.4 raw, verified 2026-12-18):
+#   WORKDIR /app, ENTRYPOINT ["/app/entrypoint.sh",
+#   "--config", "/app/config/dynacat.yml"], EXPOSE 8080.
+#   Alpine 3.24 base + zfs + su-exec; busybox wget present.
+#   The entrypoint runs the server as-is when started as a
+#   non-root user, and only drops privileges via su-exec
+#   when started as root with PUID set. This package runs
+#   as user 1000:1000, so su-exec never runs.
+# - Non-root (the reason for the wrapper below): the
+#   server's cache directory defaults to ".cache" (relative
+#   to /app) and startup FAILS if it cannot create it
+#   (internal/dynacat/dynacat.go:229-246, "creating
+#   cache-dir" is a fatal error). /app is root-owned in
+#   the image, so a stock entrypoint start as uid 1000
+#   would die there. The wrapper seeds a config that sets
+#   server.cache-dir to /app/config/.cache and
+#   server.assets-path to /app/config/assets (both inside
+#   the mounted volume), and creates both directories.
+#   If assets-path were set in the config but missing on
+#   disk, startup would also fail (config.go:655-659,
+#   "assets directory does not exist"), so the wrapper
+#   mkdirs it first. The to-do SQLite database defaults
+#   to <assets-path>/dynacat.db, so it lands in the
+#   volume too. No other write target exists outside
+#   /app/config: the UI editor writes back to
+#   /app/config/dynacat.yml, Dynawidget templates cache
+#   under /app/config/assets/dynawidgets.
+#   `user: 911:911`-style pinning to an image-internal uid
+#   was rejected (same D18 pattern as Argus #872: it
+#   would collide with the TOS installer's appdata chown).
+#   TO CONFIRM at boot check: the wrapper runs as uid
+#   1000, /app/config is writable, GET / returns 200,
+#   and no write outside /app/config occurs.
+# - Auth (upstream config.go:601-611, README): no login
+#   unless auth.users or auth.oidc is configured. The
+#   seeded config sets neither, so this package ships
+#   with NO authentication: anyone who can reach the page
+#   can view AND edit the dashboard (allow-editing
+#   defaults to true). LAN-only use is stated in every
+#   .lang section. Optional login (local users or OIDC)
+#   can be enabled in dynacat.yml with a secret key and
+#   credentials the user generates themselves; no default
+#   password or fixed secret is packaged.
+# - Seeded config: one page with a clock and a calendar
+#   widget only. Both are fully local, so the packaged
+#   default makes NO server-side external calls (no RSS,
+#   no feeds, no search redirect). Widgets the user adds
+#   fetch only the sources they configure.
+# - External communication (verified by a full check of
+#   the upstream source tree at tag 3.0.4): no telemetry,
+#   no automatic update check. The update check lives
+#   only in the `dynacat update` CLI subcommand
+#   (internal/dynacat/update.go, queries
+#   api.github.com/repos/Panonim/dynacat/releases/latest)
+#   and never runs in server mode. Dynawidgets fetch
+#   community templates only when the user adds one.
+# - Healthcheck: the image ships no HEALTHCHECK; busybox
+#   wget is in the alpine base (same pattern as Glance,
+#   Adminer, Alist). Probe / on loopback with proxy
+#   variables unset so they cannot divert it.
+#   No bash /dev/tcp: Alpine /bin/sh is busybox ash,
+#   which has no /dev/tcp.
+# - No secrets are set in environment on purpose: no
+#   password, no token, no webhook URL. TZ only.
+# - No docker.sock is mounted, so the Docker containers
+#   widget stays disabled.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: panonim/dynacat:3.0.4
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app/config
+    ports:
+      - "19476:8080"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app/config/assets /app/config/.cache
+        if [ ! -f /app/config/dynacat.yml ]; then
+          cat > /app/config/dynacat.yml <<'CONFIG_EOF'
+        # Dynacat configuration. Edit this file in the TOS data
+        # folder (or use the built-in UI editor) to add pages and
+        # widgets; it reloads automatically. Keep the server port
+        # at 8080 (the TOS package publishes it as 19476).
+        # cache-dir and assets-path MUST stay inside /app/config:
+        # the server fails to start if it cannot create the
+        # cache directory, and /app itself is not writable by
+        # the non-root user this package runs as (1000:1000).
+        # No login is configured: anyone who can reach the page
+        # can view and edit the dashboard, so keep this app on
+        # a trusted LAN only. See
+        # https://github.com/Panonim/dynacat/blob/3.0.4/docs/docs/configuration.md
+        server:
+          port: 8080
+          cache-dir: /app/config/.cache
+          assets-path: /app/config/assets
+          db-path: /app/config/assets/dynacat.db
+        pages:
+          - name: Home
+            columns:
+              - size: full
+                widgets:
+                  - type: clock
+                    hour-format: 24h
+                  - type: calendar
+                    first-day-of-week: monday
+        CONFIG_EOF
+        fi
+        exec /app/dynacat --config /app/config/dynacat.yml
+    healthcheck:
+      test: ["CMD-SHELL", "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY wget --no-verbose -Y off --tries=1 --spider http://127.0.0.1:8080/api/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+x-app-meta:
+  web:
+    port: 19476
+    protocol: http
